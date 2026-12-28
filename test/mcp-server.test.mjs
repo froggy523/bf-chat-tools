@@ -169,7 +169,7 @@ test("initialize handshake reports halo-scan", () => {
 test("tools/list includes Q&A surface", async () => {
   const tools = await client.listTools();
   const names = tools.map((t) => t.name).sort();
-  assert.equal(names.length, 31, `expected 31 tools, got ${names.length}: ${names.join(", ")}`);
+  assert.equal(names.length, 34, `expected 34 tools, got ${names.length}: ${names.join(", ")}`);
   for (const culled of ["imports_of", "recent_focus", "manifest_summary", "doc_toc", "type_hierarchy", "symbol_history", "get_symbols", "read_many", "packages_map", "encyclopedia_analyze"]) {
     assert.ok(!names.includes(culled), `culled tool ${culled} still listed`);
   }
@@ -200,6 +200,9 @@ test("tools/list includes Q&A surface", async () => {
     "test_inventory",
     "http_surface",
     "markers",
+    "task_context",
+    "co_change",
+    "verify_plan",
   ]) {
     assert.ok(names.includes(expected), `missing tool ${expected}`);
   }

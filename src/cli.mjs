@@ -32,11 +32,13 @@ Usage:
 
 Options:
   --cwd <dir>             Workspace root (default: HALO_SCAN_ROOT or process cwd)
-  --profile <name>        Tool pack profile: auto | base | full | ${listPackNames()
+  --profile <name>        Tool pack profile: auto | base | full | cline | ${listPackNames()
     .filter((p) => p !== "base")
     .join(" | ")}
                           auto fingerprints the repo (base + up to 2 secondary packs)
-                          and exposes activate_pack for the rest. Default: full set.
+                          and exposes activate_pack for the rest. cline is the full
+                          set minus read_file / list_dir / grep_search / find_files
+                          (Cline already has those). Default: full set.
   --tools <a,b,…>         Expose only these tools (allowlist; applied after --profile)
   --exclude-tools <a,b,…> Hide these tools
   --stats <file>          Append one JSON line per tools/call (name, args, ms, chars,
@@ -46,9 +48,9 @@ Options:
 Tools:
   orient    repo_overview, project_conventions, entrypoint_map, config_surface, dir_digest
   navigate  file_brief, file_outline, get_symbol, symbol_context, symbol_search, locate, who_imports
-  search    grep_search, find_files, find_symbol, find_references, markers
-  change    changed_symbols, git_history
-  quality   tests_for, test_inventory, unused_exports, config_key_usage, http_surface
+  search    grep_search, find_files, find_symbol, find_references, markers, task_context
+  change    changed_symbols, git_history, co_change
+  quality   tests_for, test_inventory, unused_exports, config_key_usage, http_surface, verify_plan
   encyclopedia  encyclopedia_overview, encyclopedia_query, encyclopedia_fact,
             encyclopedia_view, encyclopedia_scan
             (encyclopedia_analyze disabled while under development)

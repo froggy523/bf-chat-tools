@@ -401,10 +401,74 @@ test("unused_exports finds exports with no external references and flags entry f
 test("test_inventory lists JS and Python test names", async () => {
   const text = await tools.test_inventory.execute({});
   assert.match(text, /2 test file\(s\), 6 case\(s\)/);
+  assert.match(text, /## Cases per file\n3  test\/greet\.test\.mjs\n3  tests\/test_util\.py/);
+  assert.match(text, /## Case names/);
   assert.match(text, /test\/greet\.test\.mjs \(3\)\ntest: greet says hi\ndescribe: Child\n\s+it: runs/);
   assert.match(text, /tests\/test_util\.py \(3\)\ntest: test_one\nclass: TestFoo\n\s+test: test_two/);
   const filtered = await tools.test_inventory.execute({ filter: "runs" });
   assert.match(filtered, /1 test file\(s\), 1 case\(s\)/);
+  assert.doesNotMatch(filtered, /## Cases per file/, "no table for a single file");
+});
+
+test("test_inventory detail: counts drops names; auto drops them above the budget", async () => {
+  const counts = await tools.test_inventory.execute({ detail: "counts" });
+  assert.match(counts, /## Cases per file/);
+  assert.doesNotMatch(counts, /greet says hi/);
+  assert.doesNotMatch(counts, /case names omitted/, "explicit counts mode does not apologise");
+
+  // Many large test files: auto returns the table only, with a pointer.
+  const bulk = await mkdtemp(path.join(os.tmpdir(), "halo-scan-inventory-"));
+  try {
+    await mkdir(path.join(bulk, "test"));
+    for (let f = 0; f < 30; f++) {
+      const cases = Array.from({ length: 40 }, (_, i) => `test("file ${f} case ${i} does something fairly specific", () => {});`);
+      await writeFile(path.join(bulk, "test", `f${f}.test.mjs`), cases.join("\n") + "\n");
+    }
+    const bulkTools = Object.fromEntries(createToolset({ workspaceRoot: bulk }).map((t) => [t.name, t]));
+    const auto = await bulkTools.test_inventory.execute({});
+    assert.match(auto, /30 test file\(s\), 1200 case\(s\)/);
+    assert.match(auto, /## Cases per file\n40  test\/f0\.test\.mjs/);
+    assert.match(auto, /case names omitted: \d+ chars/);
+    assert.doesNotMatch(auto, /does something fairly specific/);
+    const forced = await bulkTools.test_inventory.execute({ detail: "names", max_files: 2 });
+    assert.match(forced, /does something fairly specific/);
+    assert.match(forced, /30 test file\(s\), 1200 case\(s\) \(names for the first 2 files/);
+    assert.equal((forced.match(/^40  test\/f\d+\.test\.mjs$/gm) ?? []).length, 30, "table covers every file");
+  } finally {
+    await rm(bulk, { recursive: true, force: true });
+  }
+});
+
+test("git_history show/diff return stats by default and the patch on request; blame takes a range", async () => {
+  const head = git(dir, ["rev-parse", "--short", "HEAD"]);
+  const stat = await tools.git_history.execute({ mode: "show", ref: head });
+  assert.match(stat, /trim names in greet/);
+  assert.match(stat, /src\/greet\.mjs\s+\|/);
+  assert.doesNotMatch(stat, /^\+\s+const trimmed/m, "no patch text without patch: true");
+
+  const patched = await tools.git_history.execute({ mode: "show", ref: head, patch: true });
+  assert.match(patched, /^\+\s+const trimmed/m);
+  const byPath = await tools.git_history.execute({ mode: "show", ref: head, path: "src/greet.mjs" });
+  assert.match(byPath, /^\+\s+const trimmed/m, "a path implies the patch");
+
+  const diffStat = await tools.git_history.execute({ mode: "diff", ref: `${firstHash}..${head}` });
+  assert.match(diffStat, /src\/greet\.mjs\s+\|/);
+  assert.doesNotMatch(diffStat, /^\+\s+const trimmed/m);
+
+  const blame = await tools.git_history.execute({ mode: "blame", path: "src/greet.mjs", start_line: 3, end_line: 5 });
+  const lines = blame.split("\n").filter(Boolean);
+  assert.equal(lines.length, 3);
+  assert.match(blame, /trimmed/);
+});
+
+test("git_* aliases map onto git_history modes", () => {
+  const all = createToolset({ workspaceRoot: dir });
+  const show = resolveToolCall(all, "git_show", { rev: "abc123", path: "src/x.mjs" });
+  assert.equal(show.tool.name, "git_history");
+  assert.deepEqual(show.args, { mode: "show", ref: "abc123", rev: "abc123", path: "src/x.mjs" });
+  assert.equal(resolveToolCall(all, "git_log", {}).args.mode, "log");
+  assert.equal(resolveToolCall(all, "git_blame", { path: "a" }).args.mode, "blame");
+  assert.equal(resolveToolCall(all, "git_diff", {}).args.mode, "diff");
 });
 
 test("http_surface lists routes and ignores Map.get", async () => {

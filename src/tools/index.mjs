@@ -6,6 +6,7 @@ import { createToolRegistry } from "../tool-registry.mjs";
 import { createChangeTools } from "./changes.mjs";
 import { createContextTools } from "./context.mjs";
 import { createDepsTools } from "./deps.mjs";
+import { createDiscoverTools } from "./discover.mjs";
 import { createEncyclopediaTools } from "./encyclopedia.mjs";
 import { createFsTools } from "./fs.mjs";
 import { createGitTools } from "./git.mjs";
@@ -57,7 +58,7 @@ export function createToolset({ workspaceRoot, include, exclude, profile } = {})
         "profile 'auto' requires createManagedToolset() (async fingerprint).",
       );
     }
-    names = profileNamesSync(p);
+    names = p === "cline" ? clineToolNames(all.map((t) => t.name)) : profileNamesSync(p);
     if (names && include?.length) {
       const allow = new Set(include);
       names = names.filter((n) => allow.has(n));
@@ -107,6 +108,7 @@ export async function createManagedToolset({
   if (profileKey) {
     const resolved = await resolveProfileNames(profileKey, { workspaceRoot });
     names = resolved === null ? [...catalog.keys()] : resolved;
+    if (profileKey === "cline") names = clineToolNames(names);
     if (include?.length) {
       const allow = new Set(include);
       names = names.filter((n) => allow.has(n));
@@ -129,7 +131,7 @@ export async function createManagedToolset({
   const initial = names ? names.map((n) => catalog.get(n)).filter(Boolean) : all;
   const registry = createToolRegistry(initial);
 
-  const listChanged = Boolean(profileKey && profileKey !== "full");
+  const listChanged = Boolean(profileKey && profileKey !== "full" && profileKey !== "cline");
   if (listChanged) {
     registry.add(createActivatePackTool({ catalog, registry }));
   }
@@ -142,11 +144,19 @@ function profileNamesSync(profile) {
   const p = String(profile ?? "")
     .trim()
     .toLowerCase();
-  if (!p || p === "full") return null;
+  if (!p || p === "full" || p === "cline") return null;
   if (p === "base") return [...PACKS.base];
   if (PACKS[p]) return unionPackTools(["base", p]);
-  const known = ["base", "full", ...Object.keys(PACKS).filter((k) => k !== "base")].join(", ");
+  const known = ["base", "full", "cline", ...Object.keys(PACKS).filter((k) => k !== "base")].join(", ");
   throw new Error(`Unknown profile '${profile}'. Known: ${known} (use createManagedToolset for auto).`);
+}
+
+/** Cline already ships read / list / grep / glob; hide the Halo Scan duplicates. */
+export const CLINE_SHADOWED = Object.freeze(["read_file", "list_dir", "grep_search", "find_files"]);
+
+function clineToolNames(allNames) {
+  const drop = new Set(CLINE_SHADOWED);
+  return allNames.filter((n) => !drop.has(n));
 }
 
 /** @returns {string[]} Every tool name in registration order. */
@@ -204,6 +214,15 @@ export const TOOL_ALIASES = {
   glob: { target: "find_files" },
   ls: { target: "list_dir" },
   search_symbol: { target: "symbol_search" },
+  search_codebase: { target: "task_context", args: (a) => ({ ...a, task: a.task ?? a.query ?? a.q ?? a.prompt }) },
+  codebase_search: { target: "task_context", args: (a) => ({ ...a, task: a.task ?? a.query ?? a.q ?? a.prompt }) },
+  related_files: { target: "co_change" },
+  blast_radius: { target: "co_change" },
+  how_to_test: { target: "verify_plan" },
+  git_log: { target: "git_history", args: (a) => ({ ...a, mode: "log" }) },
+  git_show: { target: "git_history", args: (a) => ({ ...a, mode: "show", ref: a.ref ?? a.rev ?? a.commit ?? a.hash }) },
+  git_blame: { target: "git_history", args: (a) => ({ ...a, mode: "blame" }) },
+  git_diff: { target: "git_history", args: (a) => ({ ...a, mode: "diff" }) },
   // merged former tools
   get_symbols: { target: "get_symbol" },
   read_many: { target: "read_file" },
@@ -242,6 +261,7 @@ function createAllTools({ workspaceRoot }) {
     ...createChangeTools({ workspaceRoot }),
     ...createFsTools({ workspaceRoot }),
     ...createSearchTools({ workspaceRoot }),
+    ...createDiscoverTools({ workspaceRoot }),
     ...createSymbolTools({ workspaceRoot }),
     ...createNavigateTools({ workspaceRoot }),
     ...createDepsTools({ workspaceRoot }),

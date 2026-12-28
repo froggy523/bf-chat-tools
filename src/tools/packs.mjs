@@ -34,6 +34,7 @@ export const PACKS = Object.freeze({
     "file_outline",
     "find_references",
     "git_history",
+    "task_context",
   ]),
   symbols: Object.freeze([
     "find_symbol",
@@ -48,6 +49,8 @@ export const PACKS = Object.freeze({
     "markers",
     "changed_symbols",
     "unused_exports",
+    "co_change",
+    "verify_plan",
   ]),
   web: Object.freeze(["http_surface"]),
   config: Object.freeze(["config_surface", "config_key_usage", "who_imports"]),
@@ -175,7 +178,7 @@ export async function resolveProfileNames(profile, { workspaceRoot } = {}) {
   const p = String(profile ?? "")
     .trim()
     .toLowerCase();
-  if (!p || p === "full") return null;
+  if (!p || p === "full" || p === "cline") return null;
   if (p === "auto") {
     if (!workspaceRoot) throw new Error("profile 'auto' requires workspaceRoot.");
     const secondary = await fingerprintWorkspace(workspaceRoot);
@@ -183,7 +186,7 @@ export async function resolveProfileNames(profile, { workspaceRoot } = {}) {
   }
   if (p === "base") return [...PACKS.base];
   if (PACKS[p]) return unionPackTools(["base", p]);
-  const known = ["auto", "base", "full", ...SECONDARY_PACKS].join(", ");
+  const known = ["auto", "base", "full", "cline", ...SECONDARY_PACKS].join(", ");
   throw new Error(`Unknown profile '${profile}'. Known: ${known}.`);
 }
 

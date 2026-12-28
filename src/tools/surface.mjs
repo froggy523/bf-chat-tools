@@ -331,6 +331,15 @@ function fileBasedRoute(rel) {
 const DEFAULT_TAGS = ["TODO", "FIXME", "HACK", "XXX", "BUG", "OPTIMIZE", "DEPRECATED"];
 
 /**
+ * `test_inventory detail: "auto"` drops case names above this size and
+ * returns only the per-file table. A 45-file suite produced 34k chars of
+ * names (~8.5k tokens) in the tool bench; the host agent spilled it to disk
+ * and the model then re-ran the tool once per file for 18 steps. The table
+ * answers the common questions; names are one more call when needed.
+ */
+export const TEST_INVENTORY_AUTO_NAMES_BUDGET = 20_000;
+
+/**
  * @param {{workspaceRoot: string}} ctx
  * @returns {import("../mcp-server.mjs").McpTool[]}
  */
@@ -345,7 +354,10 @@ export function createSurfaceTools({ workspaceRoot }) {
         "(Python), TestX funcs and t.Run names (Go), #[test] fns (Rust), [Fact]/[Theory]/[Test]/[TestMethod] and " +
         "@Test/@ParameterizedTest methods grouped by class (C#/Java/Kotlin, same-line attributes too), PHPUnit " +
         "testX/#[Test] and Pest cases (PHP), and RSpec/minitest names (Ruby). " +
-        "Complements tests_for (file mapping) with the actual case names.",
+        "Complements tests_for (file mapping) with the actual case names. " +
+        "Starts with a per-file case-count table sorted largest first; call it once over a directory, " +
+        "not once per file. When the names would be too long, only the table is returned " +
+        "(narrow with path or filter, or pass detail: 'names').",
       inputSchema: {
         type: "object",
         properties: {
@@ -353,11 +365,19 @@ export function createSurfaceTools({ workspaceRoot }) {
           filter: { type: "string", description: "Regex; keep only test names matching it (case-insensitive)." },
           max_files: { type: "integer", description: "Max test files (default 40, max 200)." },
           max_per_file: { type: "integer", description: "Max names per file (default 40, max 200)." },
+          detail: {
+            type: "string",
+            enum: ["auto", "counts", "names"],
+            description:
+              "'counts': per-file table only. 'names': table plus every case name. " +
+              "'auto' (default): names unless they would exceed the output budget.",
+          },
         },
       },
-      async execute({ path: searchPath, filter, max_files, max_per_file } = {}) {
+      async execute({ path: searchPath, filter, max_files, max_per_file, detail } = {}) {
         const maxFiles = clamp(max_files, 1, 200, 40);
         const maxPer = clamp(max_per_file, 1, 200, 40);
+        const mode = ["auto", "counts", "names"].includes(detail) ? detail : "auto";
         let filterRe = null;
         if (filter) {
           try {
@@ -371,9 +391,12 @@ export function createSurfaceTools({ workspaceRoot }) {
         const out = [`# Test inventory${searchPath ? ` under ${searchPath}` : ""}`];
         let totalTests = 0;
         let shownFiles = 0;
+        /** @type {{rel: string, count: number}[]} */
+        const counts = [];
         const body = [];
+        // Counts cover every test file (the table must be complete to answer
+        // "largest"); names are listed for the first `max_files` only.
         for (const rel of candidates) {
-          if (shownFiles >= maxFiles) break;
           const text = await readTextFile(path.join(root, rel));
           if (text == null) continue;
           let tests = extractTests(rel, text.split(/\r?\n/));
@@ -382,8 +405,10 @@ export function createSurfaceTools({ workspaceRoot }) {
             if (!filterRe && kind === "file") body.push(`\n${rel}: (no test cases recognised)`);
             continue;
           }
-          shownFiles++;
           totalTests += tests.length;
+          counts.push({ rel, count: tests.length });
+          if (shownFiles >= maxFiles) continue;
+          shownFiles++;
           const minIndent = Math.min(...tests.map((t) => t.indent));
           body.push(`\n${rel} (${tests.length})`);
           for (const t of tests.slice(0, maxPer)) {
@@ -392,10 +417,33 @@ export function createSurfaceTools({ workspaceRoot }) {
           }
           if (tests.length > maxPer) body.push(`  … ${tests.length - maxPer} more`);
         }
-        out.push(`${shownFiles} test file(s), ${totalTests} case(s)${candidates.length > shownFiles && shownFiles >= maxFiles ? ` (showing first ${maxFiles} files of ${candidates.length})` : ""}`);
+        out.push(`${counts.length} test file(s), ${totalTests} case(s)${counts.length > shownFiles ? ` (names for the first ${shownFiles} files; raise max_files for more)` : ""}`);
         if (truncated) out.push(`(only first ${MAX_FILES_SCANNED} files scanned)`);
-        out.push(...body);
-        if (!shownFiles) out.push("\n(no test files with recognised cases found)");
+        if (!counts.length) {
+          out.push("\n(no test files with recognised cases found)");
+          return out.join("\n");
+        }
+        // Per-file counts, largest first: "which test files are biggest" and
+        // "what is tested where" are answerable from this alone.
+        if (counts.length > 1) {
+          out.push("", "## Cases per file");
+          const width = String(Math.max(...counts.map((c) => c.count))).length;
+          for (const c of [...counts].sort((a, b) => b.count - a.count || a.rel.localeCompare(b.rel))) {
+            out.push(`${String(c.count).padStart(width)}  ${c.rel}`);
+          }
+        }
+        const namesText = body.join("\n");
+        const includeNames =
+          mode === "names" || (mode === "auto" && out.join("\n").length + namesText.length <= TEST_INVENTORY_AUTO_NAMES_BUDGET);
+        if (includeNames) {
+          out.push("", "## Case names", namesText);
+        } else if (mode === "auto") {
+          out.push(
+            "",
+            `(case names omitted: ${namesText.length} chars would exceed the budget; ` +
+              "narrow with path or filter, or pass detail: 'names')",
+          );
+        }
         return truncateOutput(out.join("\n"));
       },
     },

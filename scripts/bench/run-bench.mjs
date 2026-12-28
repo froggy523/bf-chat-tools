@@ -14,11 +14,16 @@
  *   bf-agent Spawns `bf-agent` with the MCP server attached. Shows what a real
  *            host does (bf-agent registers MCP tools lazily behind
  *            describe_tool/call_mcp_tool and has its own read/grep built-ins).
+ *            With `--embedded`, no MCP server is attached: bf-agent is expected
+ *            to embed halo-scan natively, and calls are counted from its step
+ *            trace. Prompt tokens come from a per-run `--session` file.
+ *            `--bf-agent-arg <arg>` (repeatable) passes extra flags through.
  *
  * Usage:
  *   node scripts/bench/run-bench.mjs run [--config <file>] [--repo <name>]... [--toolset <name>]...
  *        [--question <id>]... [--model <m>] [--driver ollama|bf-agent] [--repeat <n>]
  *        [--concurrency <n>] [--limit <n>] [--hints] [--max-steps <n>] [--out <dir>]
+ *        [--embedded] [--bf-agent-arg <arg>]...
  *   node scripts/bench/run-bench.mjs report <out-dir>
  */
 
@@ -62,6 +67,8 @@ function parseArgs(argv) {
     maxSteps: null,
     out: null,
     reportDir: null,
+    embedded: false,
+    bfAgentArgs: [],
   };
   const rest = argv.slice(1);
   for (let i = 0; i < rest.length; i++) {
@@ -84,6 +91,8 @@ function parseArgs(argv) {
     else if (a === "--hints") o.hints = true;
     else if (a === "--max-steps") o.maxSteps = Number(next());
     else if (a === "--out") o.out = next();
+    else if (a === "--embedded") o.embedded = true;
+    else if (a === "--bf-agent-arg") o.bfAgentArgs.push(next());
     else throw new Error(`Unknown argument: ${a}`);
   }
   return o;
@@ -315,6 +324,15 @@ async function runBfAgent({ config, repo, toolsetName, question, opts, outDir, r
   const readOnly = "This is a read-only question: do not create, modify, rename or delete any files, and do not run commands that change the repository.";
   const prompt = [question.prompt, readOnly, opts.hints ? HINTS : null].filter(Boolean).join("\n\n");
 
+  // A per-run session gives us the step log with prompt tokens per model call.
+  const sessionName = `bench-${runId}`.replace(/[^A-Za-z0-9_-]+/g, "-").slice(0, 120);
+  const sessionFile = path.join(repo.path, ".bf", "bf-agent", "sessions", `${sessionName}.json`);
+  try {
+    fs.rmSync(sessionFile, { force: true });
+  } catch {
+    // ignore
+  }
+
   const args = [
     findBfAgent(),
     prompt,
@@ -330,8 +348,10 @@ async function runBfAgent({ config, repo, toolsetName, question, opts, outDir, r
     String(maxSteps),
     "--wall-clock",
     String(wallClockSec),
-    "--mcp",
-    mcpParts.join(" "),
+    "--session",
+    sessionName,
+    ...(opts.embedded ? [] : ["--mcp", mcpParts.join(" ")]),
+    ...(opts.bfAgentArgs ?? []),
   ];
   const started = Date.now();
   const child = spawn(process.execPath, args, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
@@ -342,8 +362,22 @@ async function runBfAgent({ config, repo, toolsetName, question, opts, outDir, r
   const code = await new Promise((resolve) => child.on("close", resolve));
 
   // Agent-side steps: every tool the model invoked, built-ins included.
+  // bf-agent prints `[alias] requested -> real` on the line before a step
+  // whose call came in under an alias; keep the requested name.
   const agentCalls = [];
+  const nudges = [];
+  let pendingAlias = null;
   for (const line of stderr.split(/\r?\n/)) {
+    const aliasLine = line.match(/^\[alias\] ([\w-]+) -> ([\w-]+)$/);
+    if (aliasLine) {
+      pendingAlias = aliasLine[1];
+      continue;
+    }
+    const nudgeLine = line.match(/^\[nudge\] ([\w-]+) x(\d+):/);
+    if (nudgeLine) {
+      nudges.push({ tool: nudgeLine[1], count: Number(nudgeLine[2]), afterStep: agentCalls.at(-1)?.step ?? 0 });
+      continue;
+    }
     const m = line.match(/^\[step (\d+)\] ([\w-]+)\((.*)\) -> (ok|error: .*)$/);
     if (!m) continue;
     let args = {};
@@ -352,27 +386,66 @@ async function runBfAgent({ config, repo, toolsetName, question, opts, outDir, r
     } catch {
       // leave empty
     }
-    agentCalls.push({ step: Number(m[1]), tool: m[2], args, isError: m[4] !== "ok" });
+    agentCalls.push({ step: Number(m[1]), tool: m[2], alias: pendingAlias ?? undefined, args, isError: m[4] !== "ok" });
+    pendingAlias = null;
   }
-  // Server-side: which halo-scan tools actually ran.
+
+  // Token accounting from the session step log (null when unavailable).
+  let promptTokens = null;
+  let completionTokens = null;
+  let firstPromptTokens = null;
+  let sessionSteps = [];
+  try {
+    const session = JSON.parse(fs.readFileSync(sessionFile, "utf8"));
+    sessionSteps = Array.isArray(session.steps) ? session.steps : [];
+    const withTokens = sessionSteps.filter((s) => typeof s.promptTokens === "number");
+    if (withTokens.length) {
+      promptTokens = withTokens.reduce((n, s) => n + s.promptTokens, 0);
+      firstPromptTokens = withTokens[0].promptTokens;
+    }
+    const withCompletion = sessionSteps.filter((s) => typeof s.completionTokens === "number");
+    if (withCompletion.length) completionTokens = withCompletion.reduce((n, s) => n + s.completionTokens, 0);
+  } catch {
+    // no session written (crash before the first save) — leave nulls
+  } finally {
+    try {
+      fs.rmSync(sessionFile, { force: true });
+    } catch {
+      // ignore
+    }
+  }
+
+  // Which halo-scan tools actually ran.
   const calls = [];
-  if (fs.existsSync(statsFile)) {
+  if (opts.embedded) {
+    // Embedded: halo-scan tools are native bf-agent tools; count the ones
+    // whose names belong to halo-scan (shared names like read_file and
+    // grep_search count too — in embedded mode they *are* halo-scan's).
+    const haloNames = new Set(listToolNames());
+    const haloCalls = agentCalls.filter((c) => haloNames.has(c.tool));
+    for (const c of haloCalls) calls.push({ step: c.step, tool: c.tool, alias: c.alias, args: c.args, ms: null, chars: null, isError: c.isError, unknown: false });
+  } else if (fs.existsSync(statsFile)) {
     for (const line of fs.readFileSync(statsFile, "utf8").split("\n")) {
       if (!line.trim()) continue;
       const r = JSON.parse(line);
       calls.push({ step: null, tool: r.tool, args: r.args, ms: r.ms, chars: r.chars, isError: r.isError, unknown: r.unknown });
     }
   }
+  const budgetStop = /Stopped at the prompt-token budget/.test(stderr);
+  const wallClockStop = /Stopped at the wall-clock budget/.test(stderr);
   return {
     calls,
     agentCalls,
-    promptTokens: null,
-    completionTokens: null,
-    firstPromptTokens: null,
+    nudges,
+    promptTokens,
+    completionTokens,
+    firstPromptTokens,
     schemaChars: null,
     toolCount: include ? include.length : null,
+    modelSteps: sessionSteps.length || null,
     answer: stdout.trim(),
-    stopReason: code === 0 ? "answer" : code === 2 ? "max-steps" : "error",
+    stopReason:
+      code === 0 ? "answer" : code === 2 ? (budgetStop ? "token-budget" : wallClockStop ? "wall-clock" : "max-steps") : "error",
     error: code === 0 || code === 2 ? null : stderr.split(/\r?\n/).filter(Boolean).slice(-3).join(" | "),
     elapsedMs: Date.now() - started,
   };
@@ -629,7 +702,10 @@ export function buildReport(runs, config) {
       const counts = new Map();
       for (const r of rs) for (const c of r.agentCalls ?? []) counts.set(c.tool, (counts.get(c.tool) ?? 0) + 1);
       const rows = [...counts.entries()].sort((x, y) => y[1] - x[1]).map(([n, c]) => [n, c]);
-      lines.push(`### ${ts}: ${fmt(mean(rs.map((r) => (r.agentCalls ?? []).length)))} agent calls/run, of which ${fmt(mean(rs.map((r) => r.calls.length)))} reached halo-scan`, "");
+      const errAgent = rs.reduce((n, r) => n + (r.agentCalls ?? []).filter((c) => c.isError).length, 0);
+      const stepsKnown = rs.filter((r) => r.modelSteps != null);
+      const stepsNote = stepsKnown.length ? `, ${fmt(mean(stepsKnown.map((r) => r.modelSteps)))} model round-trips/run` : "";
+      lines.push(`### ${ts}: ${fmt(mean(rs.map((r) => (r.agentCalls ?? []).length)))} agent calls/run (${errAgent} errors), of which ${fmt(mean(rs.map((r) => r.calls.length)))} reached halo-scan${stepsNote}`, "");
       lines.push(table(["agent tool", "calls"], rows), "");
     }
   }

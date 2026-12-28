@@ -7,6 +7,9 @@ directory.
 Zero npm dependencies. Compatible with Bitfield Ollama Agent (`bf-agent --mcp`) and
 other MCP clients that speak newline-delimited JSON-RPC over stdio.
 
+The agent: [Bitfield Ollama Agent](https://www.bitfieldcreek.com/bf-agent).
+Try it with `npx @bitfieldcreek/bf-agent "summarize README.md"`.
+
 Package: [`@bitfieldcreek/halo-scan`](https://www.npmjs.com/package/@bitfieldcreek/halo-scan) ·
 Source: [froggy523/bf-chat-tools](https://github.com/froggy523/bf-chat-tools)
 
@@ -59,6 +62,7 @@ Halo Scan exists to make that cheap and intentional:
 | --- | --- |
 | `grep_search` | Regex content search; code hits tagged `[in Class.method]`. `expand: "symbol"` returns the enclosing bodies instead of lines |
 | `find_files` | Glob / name search |
+| `task_context` | Free-text task → ranked symbols (signature, line range, why it matched, likely tests). Use first when the identifier is unknown |
 | `find_symbol` | Heuristic definition lookup (JS/TS/Python/Go/Rust/…) |
 | `find_references` | Identifier references tagged with the enclosing symbol. `group_by: "caller"` collapses to one row per caller |
 | `markers` | TODO / FIXME / HACK / XXX … with enclosing symbol and per-tag counts |
@@ -68,17 +72,19 @@ Halo Scan exists to make that cheap and intentional:
 | Tool | Purpose |
 | --- | --- |
 | `changed_symbols` | Which functions/classes a diff touches (added / modified / deleted) plus affected tests. Working tree, staged, `since` branch, `ref` range, or `commits: N` for “what was worked on recently” |
-| `git_history` | `log` / `blame` / `show` / `diff` (read-only) |
+| `co_change` | Files that historically change with a path, split into code / tests / docs / config. `like: <sibling>` shows the commit that first added that file and everything it touched |
+| `git_history` | `log` / `blame` / `show` / `diff` (read-only). `show` and `diff` return the message and `--stat` by default; `patch: true` (or a `path`) adds the diff, capped at 16k chars. `blame` takes `start_line` / `end_line`. Also answers to `git_log` / `git_show` / `git_blame` / `git_diff` |
 
 ### Quality
 
 | Tool | Purpose |
 | --- | --- |
 | `tests_for` | Map source ↔ tests via per-ecosystem naming conventions, mirrored test trees, reverse imports, and Rust `#[cfg(test)]` modules |
-| `test_inventory` | Test files with their case names (JS/TS, Python, Go, Rust, C#/Java/Kotlin grouped by class, PHPUnit/Pest, Ruby) |
+| `test_inventory` | Per-file case-count table (largest first) plus the case names (JS/TS, Python, Go, Rust, C#/Java/Kotlin grouped by class, PHPUnit/Pest, Ruby). `detail: "auto"` drops the names when they would exceed 20k chars; `"counts"` / `"names"` force either |
 | `unused_exports` | Exported / public top-level symbols with no references outside their own file (descends into C#/TS namespaces; entry files flagged) |
 | `config_key_usage` | Where an env/config key is read in code and where it is defined in config files |
 | `http_surface` | Route table for Express/Fastify/Hapi/NestJS, Flask/FastAPI/Django, Go, ASP.NET (attributes, minimal APIs), Spring, JAX-RS, Micronaut, Ktor, axum/actix, Rails, Laravel, Next.js file routes |
+| `verify_plan` | Scoped test / lint / typecheck / build commands for the working-tree diff (or `paths[]`). Emits commands only; the host runs them |
 
 ### Read
 
@@ -89,14 +95,16 @@ Halo Scan exists to make that cheap and intentional:
 
 All paths are confined to the workspace root (`--cwd`).
 
-31 tools are listed (26 live-tree tools + 5 encyclopedia tools from Encircle;
+34 tools are listed (29 live-tree tools + 5 encyclopedia tools from Encircle;
 `encyclopedia_analyze` is disabled while under development). A handful of **unlisted aliases** are accepted by
 `tools/call` at zero schema cost, because models reach for them anyway:
 `search` / `grep` / `rg` / `search_code` → `grep_search` (`query` → `pattern`),
 `open_file` / `view_file` / `cat` → `read_file` (`start_line`/`end_line` →
 `offset`/`limit`), `list_files` / `glob` → `find_files`, `ls` → `list_dir`,
-`tree` → `dir_digest`, `search_symbol` → `symbol_search`, and the pre-merge
-names `get_symbols`, `read_many`, `symbol_history`, `type_hierarchy`,
+`tree` → `dir_digest`, `search_symbol` → `symbol_search`,
+`search_codebase` / `codebase_search` → `task_context`,
+`related_files` / `blast_radius` → `co_change`, `how_to_test` → `verify_plan`,
+and the pre-merge names `get_symbols`, `read_many`, `symbol_history`, `type_hierarchy`,
 `imports_of`, `manifest_summary`, `packages_map`, `recent_focus`. An alias only
 resolves when its target is in the active toolset; `--stats` records the alias
 next to the tool that ran.
@@ -113,10 +121,11 @@ grouped into packs. `--profile` selects which packs appear in `tools/list`:
 
 | Profile | Tools |
 | --- | --- |
-| *(default)* / `full` | All 31 tools |
-| `base` | Orientation, fs, search, core symbols, git + `activate_pack` |
+| *(default)* / `full` | All 34 tools |
+| `base` | Orientation, fs, search, core symbols, git, `task_context` + `activate_pack` |
 | `symbols` / `quality` / `web` / `config` / `encyclopedia` | `base` ∪ that pack + `activate_pack` |
 | `auto` | Fingerprint the repo: `base` + up to 2 secondary packs (priority `symbols` > `quality` > `web` > `config` > `encyclopedia`) + `activate_pack` |
+| `cline` | Full set minus `read_file`, `list_dir`, `grep_search`, `find_files` (Cline already ships those). No `activate_pack` |
 
 The `encyclopedia` pack exposes Encircle’s store tools (`encyclopedia_overview`,
 `encyclopedia_query`, `encyclopedia_fact`, `encyclopedia_view`, `encyclopedia_scan`).
@@ -140,6 +149,8 @@ Pick the entry point that matches the question, then narrow:
 
 - **"What is this repo?"** `repo_overview` (manifests and packages included) →
   `project_conventions` / `entrypoint_map`.
+- **"Where is the code for this task?"** `task_context` with the task text, then
+  `get_symbol` / `symbol_context` on a ranked hit.
 - **"Tell me about this file."** `file_brief`, then `get_symbol` (`name` or
   `names[]`) for the parts you need.
 - **"Explain this error / line."** `locate` with a stack trace or `path` +
@@ -147,7 +158,8 @@ Pick the entry point that matches the question, then narrow:
 - **"What changed and what does it touch?"** `changed_symbols` (`since: main`
   for a branch), then `symbol_context` on the interesting ones.
 - **"I'm about to change X."** `symbol_context` (hierarchy included;
-  `history: N` for its commit log).
+  `history: N` for its commit log), then `co_change` for files that usually
+  move with it. After the edit, `verify_plan` for the commands to run.
 - **"What exists?"** `symbol_search`, `test_inventory`, `http_surface`,
   `markers`, `unused_exports`.
 
@@ -210,6 +222,25 @@ bf-agent --mcp "halo-scan --cwd ."
 # or, from this repo:
 bf-agent --mcp "node d:/source/repos/halo/bf-chat-tools/src/cli.mjs --cwd ."
 ```
+
+### Cline
+
+```json
+{
+  "mcpServers": {
+    "halo-scan": {
+      "command": "npx",
+      "args": ["-y", "@bitfieldcreek/halo-scan", "--cwd", "${workspaceFolder}", "--profile", "cline"],
+      "disabled": false,
+      "autoApprove": []
+    }
+  }
+}
+```
+
+`--profile cline` drops the four tools that duplicate Cline built-ins so the
+model is steered toward `task_context`, `file_outline`, and the other
+structured calls. Ask it to start a coding task with `task_context`.
 
 ### Cursor / other MCP hosts
 
