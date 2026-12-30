@@ -237,6 +237,137 @@ async function describeLocation(root, rel, lineNo, { bodyLines, full }) {
 // ---------------------------------------------------------------------------
 
 /**
+ * Full symbol_context report. Shared by symbol_context, explain, and the
+ * one-hit get_symbol / find_symbol path.
+ */
+export async function runSymbolContext(root, { name, path: searchPath, max_lines, max_callers, history } = {}) {
+  const symbol = normalizeSymbolName(name);
+  const maxLines = clamp(max_lines, 5, 400, 80);
+  const maxCallers = clamp(max_callers, 1, 100, 25);
+  const historyMax = clamp(history, 1, 40, 1);
+  const leaf = symbol.split(".").pop();
+
+  const { files: all, truncated } = await collectFiles(root, root);
+  const allCode = all.filter(isCodeFile);
+  const scope = searchPath ? (await codeFilesUnder(root, searchPath)).files : allCode;
+
+  const defs = await findDefinitions(root, scope, symbol);
+  if (!defs.length) {
+    return `No definition found for '${symbol}' in ${scope.length} code file(s). Try find_symbol (fuzzy) or grep_search.`;
+  }
+  const primary = defs[0];
+  const text = await readTextFile(path.join(root, primary.rel));
+  if (text == null) throw new Error(`Could not read ${primary.rel}.`);
+  const lines = text.split(/\r?\n/);
+
+  const out = [`# Symbol context: ${symbol}`];
+  out.push("\n## Definition");
+  out.push(renderBody(primary.rel, primary.sym, lines, maxLines).text);
+  if (defs.length > 1) {
+    out.push(
+      `\nAlso defined at (${defs.length - 1}) — pass path to select:\n` +
+        defs.slice(1, 8).map((m) => `  ${m.rel}:${m.sym.line}-${m.sym.endLine} ${m.sym.kind} ${m.sym.qualified}`).join("\n"),
+    );
+  }
+
+  const { hits, truncatedAt } = await scanReferences(root, allCode, leaf, { maxHits: 300, skipDefOf: primary.sym });
+  const testHits = hits.filter((h) => isTestPath(h.rel));
+  const importFiles = new Set(hits.filter((h) => h.isImport && !isTestPath(h.rel)).map((h) => h.rel));
+  const codeHits = hits.filter((h) => !isTestPath(h.rel) && !h.isImport);
+
+  const owner = primary.sym.parent && CONTAINER_KINDS.has(primary.sym.parent.kind) ? primary.sym.parent.leaf : null;
+  const isMemberLookup = Boolean(owner) || symbol.includes(".");
+  const ownerRe = owner ? wordRegex(owner) : null;
+  const likely = isMemberLookup
+    ? codeHits.filter((h) => h.member || h.rel === primary.rel || (ownerRe && ownerRe.test(h.text)))
+    : codeHits;
+  const weak = isMemberLookup ? codeHits.filter((h) => !likely.includes(h)) : [];
+  const callerGroups = groupHitsByCaller(likely);
+  out.push(`\n## Callers (${likely.length} reference(s) in ${callerGroups.length} place(s)${truncatedAt ? ", scan capped" : ""})`);
+  out.push(callerGroups.length ? formatCallerRows(callerGroups, maxCallers).join("\n") : "(none outside tests)");
+  if (weak.length) {
+    const weakGroups = groupHitsByCaller(weak);
+    out.push(`\n### Bare '${leaf}' references (may be other symbols with the same name): ${weak.length} in ${weakGroups.length} place(s)`);
+    out.push(formatCallerRows(weakGroups, Math.min(10, maxCallers)).join("\n"));
+  }
+  if (importFiles.size) out.push(`imported by ${importFiles.size} file(s): ${[...importFiles].slice(0, 10).join(", ")}${importFiles.size > 10 ? ", …" : ""}`);
+
+  const called = calledIdentifiers(lines, primary.sym.line, primary.sym.endLine, {
+    skipLine: primary.sym.defLine,
+    language: languageFor(primary.rel),
+  });
+  const index = await buildSymbolIndex(root, allCode);
+  const calleeRows = [];
+  for (const id of called) {
+    if (id === leaf) continue;
+    const targets = index.get(id);
+    if (!targets?.length) continue;
+    const t = targets[0];
+    calleeRows.push(`${id} → ${t.rel}:${t.sym.line}-${t.sym.endLine} ${t.sym.kind}${targets.length > 1 ? ` (+${targets.length - 1} more def)` : ""}`);
+    if (calleeRows.length >= 30) break;
+  }
+  out.push(`\n## Callees defined in workspace (${calleeRows.length})`);
+  out.push(calleeRows.length ? calleeRows.join("\n") : "(none recognised)");
+
+  const testFiles = [...new Set(testHits.map((h) => h.rel))];
+  out.push(`\n## Tests referencing it (${testFiles.length})`);
+  out.push(testFiles.length ? testFiles.slice(0, 20).join("\n") : "(none)");
+
+  if (CONTAINER_KINDS.has(primary.sym.kind) && primary.sym.kind !== "impl") {
+    out.push(...renderHierarchy(primary, index, leaf));
+  }
+
+  if (isGitRepo(root)) {
+    const commits = commitsForRange(root, primary.rel, primary.sym.line, primary.sym.endLine, { max: historyMax });
+    out.push(historyMax > 1 ? `\n## History (${commits.length} commit(s), newest first)` : "\n## Last change");
+    if (!commits.length) out.push("(no git history for this range; file may be untracked)");
+    else for (const c of commits) out.push(`${c.hash} ${c.date} ${c.author}: ${c.subject}`);
+    if (commits.length && historyMax > 1) out.push(`Use git_history mode='show' ref='<hash>' path='${primary.rel}' for a patch.`);
+  }
+  if (truncated) out.push(`\n(only first ${MAX_FILES_SCANNED} files scanned)`);
+  return truncateOutput(out.join("\n"));
+}
+
+/** Locate report for path+line or a stack trace. Shared by locate and explain. */
+export async function runLocate(root, { path: filePath, line, trace, body_lines, max_frames } = {}) {
+  const bodyLines = clamp(body_lines, 5, 400, 80);
+  if (trace && String(trace).trim()) {
+    const maxFrames = clamp(max_frames, 1, 20, 8);
+    const frames = parseFrames(String(trace));
+    if (!frames.length) return "No file:line frames recognised in the trace.";
+    const { files: all } = await collectFiles(root, root);
+    const lowerMap = new Map(all.map((f) => [f.toLowerCase(), f]));
+    const out = [`# Locate: stack trace (${frames.length} frame(s) parsed)`];
+    let shown = 0;
+    let skipped = 0;
+    for (const fr of frames) {
+      if (shown >= maxFrames) break;
+      const resolved = resolveFramePath(root, fr.raw, all, lowerMap);
+      if (!resolved) {
+        skipped++;
+        continue;
+      }
+      shown++;
+      out.push(`\n## Frame ${shown}: ${resolved.rel}:${fr.line}${fr.fn ? `  (${fr.fn})` : ""}${resolved.ambiguous ? "  [path ambiguous; best guess]" : ""}`);
+      out.push(await describeLocation(root, resolved.rel, fr.line, { bodyLines, full: shown === 1 }));
+    }
+    if (!shown) out.push("\n(no frames resolved to workspace files)");
+    if (skipped) out.push(`\n(${skipped} frame(s) outside the workspace skipped)`);
+    return truncateOutput(out.join("\n"));
+  }
+
+  if (!filePath || !line) throw new Error("Provide path and line, or trace.");
+  const abs = resolveWithinRoot(root, filePath);
+  if ((await pathKind(abs)) !== "file") throw new Error(`Path '${filePath}' is not a file.`);
+  const rel = toRel(root, abs);
+  const out = [`# Locate: ${rel}:${line}`];
+  out.push(await describeLocation(root, rel, Number(line), { bodyLines, full: true }));
+  return truncateOutput(out.join("\n"));
+}
+
+export { parseFrames, resolveFramePath, describeLocation };
+
+/**
  * @param {{workspaceRoot: string}} ctx
  * @returns {import("../mcp-server.mjs").McpTool[]}
  */
@@ -263,98 +394,8 @@ export function createNavigateTools({ workspaceRoot }) {
         },
         required: ["name"],
       },
-      async execute({ name, path: searchPath, max_lines, max_callers, history }) {
-        const symbol = normalizeSymbolName(name);
-        const maxLines = clamp(max_lines, 5, 400, 80);
-        const maxCallers = clamp(max_callers, 1, 100, 25);
-        const historyMax = clamp(history, 1, 40, 1);
-        const leaf = symbol.split(".").pop();
-
-        const { files: all, truncated } = await collectFiles(root, root);
-        const allCode = all.filter(isCodeFile);
-        const scope = searchPath ? (await codeFilesUnder(root, searchPath)).files : allCode;
-
-        const defs = await findDefinitions(root, scope, symbol);
-        if (!defs.length) {
-          return `No definition found for '${symbol}' in ${scope.length} code file(s). Try find_symbol (fuzzy) or grep_search.`;
-        }
-        const primary = defs[0];
-        const text = await readTextFile(path.join(root, primary.rel));
-        if (text == null) throw new Error(`Could not read ${primary.rel}.`);
-        const lines = text.split(/\r?\n/);
-
-        const out = [`# Symbol context: ${symbol}`];
-        out.push("\n## Definition");
-        out.push(renderBody(primary.rel, primary.sym, lines, maxLines).text);
-        if (defs.length > 1) {
-          out.push(
-            `\nAlso defined at (${defs.length - 1}) — pass path to select:\n` +
-              defs.slice(1, 8).map((m) => `  ${m.rel}:${m.sym.line}-${m.sym.endLine} ${m.sym.kind} ${m.sym.qualified}`).join("\n"),
-          );
-        }
-
-        // Callers (workspace-wide), excluding hits inside the primary body.
-        const { hits, truncatedAt } = await scanReferences(root, allCode, leaf, { maxHits: 300, skipDefOf: primary.sym });
-        const testHits = hits.filter((h) => isTestPath(h.rel));
-        const importFiles = new Set(hits.filter((h) => h.isImport && !isTestPath(h.rel)).map((h) => h.rel));
-        const codeHits = hits.filter((h) => !isTestPath(h.rel) && !h.isImport);
-
-        // Precision for members: `x.leaf(` / same-file / owner-name-on-line are likely; bare `leaf(` elsewhere is weak.
-        const owner = primary.sym.parent && CONTAINER_KINDS.has(primary.sym.parent.kind) ? primary.sym.parent.leaf : null;
-        const isMemberLookup = Boolean(owner) || symbol.includes(".");
-        const ownerRe = owner ? wordRegex(owner) : null;
-        const likely = isMemberLookup
-          ? codeHits.filter((h) => h.member || h.rel === primary.rel || (ownerRe && ownerRe.test(h.text)))
-          : codeHits;
-        const weak = isMemberLookup ? codeHits.filter((h) => !likely.includes(h)) : [];
-        const callerGroups = groupHitsByCaller(likely);
-        out.push(`\n## Callers (${likely.length} reference(s) in ${callerGroups.length} place(s)${truncatedAt ? ", scan capped" : ""})`);
-        out.push(callerGroups.length ? formatCallerRows(callerGroups, maxCallers).join("\n") : "(none outside tests)");
-        if (weak.length) {
-          const weakGroups = groupHitsByCaller(weak);
-          out.push(`\n### Bare '${leaf}' references (may be other symbols with the same name): ${weak.length} in ${weakGroups.length} place(s)`);
-          out.push(formatCallerRows(weakGroups, Math.min(10, maxCallers)).join("\n"));
-        }
-        if (importFiles.size) out.push(`imported by ${importFiles.size} file(s): ${[...importFiles].slice(0, 10).join(", ")}${importFiles.size > 10 ? ", …" : ""}`);
-
-        // Callees: identifiers called inside the body that are defined in the workspace.
-        const called = calledIdentifiers(lines, primary.sym.line, primary.sym.endLine, {
-          skipLine: primary.sym.defLine,
-          language: languageFor(primary.rel),
-        });
-        const index = await buildSymbolIndex(root, allCode);
-        const calleeRows = [];
-        for (const id of called) {
-          if (id === leaf) continue;
-          const targets = index.get(id);
-          if (!targets?.length) continue;
-          const t = targets[0];
-          calleeRows.push(`${id} → ${t.rel}:${t.sym.line}-${t.sym.endLine} ${t.sym.kind}${targets.length > 1 ? ` (+${targets.length - 1} more def)` : ""}`);
-          if (calleeRows.length >= 30) break;
-        }
-        out.push(`\n## Callees defined in workspace (${calleeRows.length})`);
-        out.push(calleeRows.length ? calleeRows.join("\n") : "(none recognised)");
-
-        // Tests
-        const testFiles = [...new Set(testHits.map((h) => h.rel))];
-        out.push(`\n## Tests referencing it (${testFiles.length})`);
-        out.push(testFiles.length ? testFiles.slice(0, 20).join("\n") : "(none)");
-
-        // Hierarchy (container types only): declared supertypes and workspace subtypes / implementers.
-        if (CONTAINER_KINDS.has(primary.sym.kind) && primary.sym.kind !== "impl") {
-          out.push(...renderHierarchy(primary, index, leaf));
-        }
-
-        // History
-        if (isGitRepo(root)) {
-          const commits = commitsForRange(root, primary.rel, primary.sym.line, primary.sym.endLine, { max: historyMax });
-          out.push(historyMax > 1 ? `\n## History (${commits.length} commit(s), newest first)` : "\n## Last change");
-          if (!commits.length) out.push("(no git history for this range; file may be untracked)");
-          else for (const c of commits) out.push(`${c.hash} ${c.date} ${c.author}: ${c.subject}`);
-          if (commits.length && historyMax > 1) out.push(`Use git_history mode='show' ref='<hash>' path='${primary.rel}' for a patch.`);
-        }
-        if (truncated) out.push(`\n(only first ${MAX_FILES_SCANNED} files scanned)`);
-        return truncateOutput(out.join("\n"));
+      execute(args) {
+        return runSymbolContext(root, args ?? {});
       },
     },
 
@@ -375,40 +416,8 @@ export function createNavigateTools({ workspaceRoot }) {
           max_frames: { type: "integer", description: "Max trace frames to resolve (default 8, max 20)." },
         },
       },
-      async execute({ path: filePath, line, trace, body_lines, max_frames } = {}) {
-        const bodyLines = clamp(body_lines, 5, 400, 80);
-        if (trace && String(trace).trim()) {
-          const maxFrames = clamp(max_frames, 1, 20, 8);
-          const frames = parseFrames(String(trace));
-          if (!frames.length) return "No file:line frames recognised in the trace.";
-          const { files: all } = await collectFiles(root, root);
-          const lowerMap = new Map(all.map((f) => [f.toLowerCase(), f]));
-          const out = [`# Locate: stack trace (${frames.length} frame(s) parsed)`];
-          let shown = 0;
-          let skipped = 0;
-          for (const fr of frames) {
-            if (shown >= maxFrames) break;
-            const resolved = resolveFramePath(root, fr.raw, all, lowerMap);
-            if (!resolved) {
-              skipped++;
-              continue;
-            }
-            shown++;
-            out.push(`\n## Frame ${shown}: ${resolved.rel}:${fr.line}${fr.fn ? `  (${fr.fn})` : ""}${resolved.ambiguous ? "  [path ambiguous; best guess]" : ""}`);
-            out.push(await describeLocation(root, resolved.rel, fr.line, { bodyLines, full: shown === 1 }));
-          }
-          if (!shown) out.push("\n(no frames resolved to workspace files)");
-          if (skipped) out.push(`\n(${skipped} frame(s) outside the workspace skipped)`);
-          return truncateOutput(out.join("\n"));
-        }
-
-        if (!filePath || !line) throw new Error("Provide path and line, or trace.");
-        const abs = resolveWithinRoot(root, filePath);
-        if ((await pathKind(abs)) !== "file") throw new Error(`Path '${filePath}' is not a file.`);
-        const rel = toRel(root, abs);
-        const out = [`# Locate: ${rel}:${line}`];
-        out.push(await describeLocation(root, rel, Number(line), { bodyLines, full: true }));
-        return truncateOutput(out.join("\n"));
+      execute(args) {
+        return runLocate(root, args ?? {});
       },
     },
 

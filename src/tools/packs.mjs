@@ -35,6 +35,9 @@ export const PACKS = Object.freeze({
     "find_references",
     "git_history",
     "task_context",
+    "orient",
+    "explain",
+    "explain_failure",
   ]),
   symbols: Object.freeze([
     "find_symbol",

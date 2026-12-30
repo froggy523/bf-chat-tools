@@ -290,17 +290,27 @@ export function createContextTools({ workspaceRoot }) {
       async execute({ include_excerpts = true } = {}) {
         const sections = ["# Project conventions"];
         const present = await listMatching(root, CONVENTION_FILES);
+        const checked = ["AGENTS.md", "CONTRIBUTING.md", ".editorconfig", "eslint / prettier / biome", "CI workflows"];
         if (present.length) {
           sections.push("\n## Config / rule files");
           sections.push(present.join(", "));
         } else {
           sections.push("\n## Config / rule files\n(none of the common names found)");
         }
+        const absent = [];
+        if (!present.includes("AGENTS.md") && !present.includes("AGENT.md") && !present.includes("CLAUDE.md")) absent.push("AGENTS.md / CLAUDE.md");
+        if (!present.includes("CONTRIBUTING.md")) absent.push("CONTRIBUTING.md");
+        if (!present.includes(".editorconfig")) absent.push(".editorconfig");
+        if (!present.some((n) => /eslint|prettier|biome|ruff|flake8|rubocop|rustfmt/i.test(n))) absent.push("lint/format config");
+        sections.push(`\n## Checked\n${checked.join(", ")}`);
+        if (absent.length) sections.push(`absent: ${absent.join(", ")}`);
 
         const ci = await listCiWorkflows(root);
         if (ci.length) {
           sections.push("\n## CI");
           sections.push(ci.join("\n"));
+        } else {
+          sections.push("\n## CI\n(no workflow files found)");
         }
 
         if (include_excerpts !== false) {

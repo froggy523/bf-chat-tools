@@ -15,6 +15,7 @@ import {
   renderBody,
   wordRegex,
 } from "../analysis.mjs";
+import { runSymbolContext } from "./navigate.mjs";
 import { enclosingSymbol, enclosingTag, formatOutline, getOutline, isCodeFile } from "../outline.mjs";
 import { collectFiles, MAX_FILES_SCANNED, pathKind, readTextFile, resolveWithinRoot, toRel, truncateOutput } from "../workspace.mjs";
 
@@ -139,8 +140,9 @@ export function createSymbolTools({ workspaceRoot }) {
         "Call this instead of find_symbol + read_file when you already know the name. " +
         "Accepts 'name' or 'Parent.name' (e.g. 'Widget.load', 'Server.Start'). " +
         "If several definitions share the name, the first body is returned and the others are listed with path:start-end; " +
-        "pass 'path' to pick one. Pass 'names' (2-12) instead of 'name' to fetch several bodies in one call. " +
-        "Falls back to a context window when the definition shape is not recognised.",
+        "pass 'path' to pick one. When there is one clear definition, the result also includes callers, callees, " +
+        "tests, and the last commit (same bundle as symbol_context). Pass 'names' (2-12) instead of 'name' to fetch " +
+        "several bodies in one call. Falls back to a context window when the definition shape is not recognised.",
       inputSchema: {
         type: "object",
         properties: {
@@ -172,6 +174,10 @@ export function createSymbolTools({ workspaceRoot }) {
 
         // Pass 1: outline-based exact matches (ranked: exact qualified first, impl blocks last).
         const matches = await findDefinitions(root, files, symbol);
+
+        if (matches.length === 1) {
+          return runSymbolContext(root, { name: symbol, path: searchPath, max_lines: maxLines });
+        }
 
         if (matches.length > 0) {
           const out = [];
@@ -281,7 +287,8 @@ export function createSymbolTools({ workspaceRoot }) {
       name: "find_symbol",
       description:
         "Find where a symbol (function, class, type, const) is defined; returns path:line with a few lines of context. " +
-        "Use when you need locations or aren't sure of the exact name. If you want the body, call get_symbol instead.",
+        "When there is one clear definition, returns the symbol_context bundle (body, callers, tests, last commit) instead. " +
+        "Use when you need locations or aren't sure of the exact name.",
       inputSchema: {
         type: "object",
         properties: {
@@ -301,6 +308,11 @@ export function createSymbolTools({ workspaceRoot }) {
         const symbol = normalizeSymbolName(name);
         const maxHits = Math.min(Math.max(1, max_results ?? DEFAULT_MAX), MAX_CAP);
         const { files, truncated } = await codeFilesUnder(root, searchPath);
+
+        const outlineHits = await findDefinitions(root, files, symbol);
+        if (outlineHits.length === 1) {
+          return runSymbolContext(root, { name: symbol, path: searchPath });
+        }
 
         const defs = definitionRegexes(symbol);
         const hits = [];
@@ -322,6 +334,13 @@ export function createSymbolTools({ workspaceRoot }) {
             `No definition-like matches for '${symbol}' in ${files.length} code file(s). ` +
             `Try find_references or grep_search (case_insensitive) if the exact name is uncertain.`
           );
+        }
+        if (hits.length === 1 && outlineHits.length <= 1) {
+          try {
+            return await runSymbolContext(root, { name: symbol, path: searchPath });
+          } catch {
+            // fall through to the location listing
+          }
         }
         const notes = [];
         if (hits.length >= maxHits) notes.push(`stopped at ${maxHits} hits`);

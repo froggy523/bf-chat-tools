@@ -38,6 +38,7 @@ Halo Scan exists to make that cheap and intentional:
 
 | Tool | Purpose |
 | --- | --- |
+| `orient` | One-call start briefing: overview, how to run/test, env/port names, source digest, and contributor rules, including convention files that were checked and found absent |
 | `repo_overview` | Top-level listing, languages, README head, git snapshot, plus manifest summaries (direct deps, engines, workspaces, lockfiles for `package.json`, `pyproject.toml`, `Cargo.toml`, `go.mod`, `pom.xml`, `build.gradle(.kts)`, `*.sln` / `*.csproj`) and a packages / projects map for monorepos and solutions. `manifest: <path>` narrows to one manifest |
 | `project_conventions` | AGENTS/CONTRIBUTING, editorconfig, lint/format configs, CI workflow names |
 | `entrypoint_map` | How to run the project: scripts, bins, Makefile/just targets, Dockerfile CMD, Maven/Gradle `mainClass`, `.csproj` output type + launch profiles, and the files that define `main()` |
@@ -50,20 +51,21 @@ Halo Scan exists to make that cheap and intentional:
 | --- | --- |
 | `file_brief` | One-call file summary: header comment, top-level symbols, one-hop import graph (resolved imports + importers, language-aware — see below), likely tests, recent commits |
 | `file_outline` | Structure of a file (or directory) without reading it: symbols, line ranges, nesting, imports |
-| `get_symbol` | Full source of a function / class / method / type by name (`parse` or `Parser.parse`), with line numbers. `names: [...]` fetches 2–12 in one call |
+| `get_symbol` | Full source of a function / class / method / type by name (`parse` or `Parser.parse`), with line numbers. `names: [...]` fetches 2–12 in one call. One clear hit also returns callers, tests, and last commit |
 | `symbol_context` | Everything about one symbol: body, callers grouped by enclosing function, workspace callees, referencing tests, last commit. Classes / interfaces / traits also get supertypes and (recursive) subtypes / implementers; `history: N` expands the last commit into a `git log -L` history |
 | `symbol_search` | Regex over symbol *names* with kind / exported filters (`^handle`, exported classes under `src/` = public API) |
 | `locate` | Explain `path:line` (enclosing chain + marked body) or resolve a pasted stack trace to workspace symbols |
+| `explain` | Symbol name, `path:line`, stack trace, or short free-text ask → body, callers, callees, tests, last commit |
 | `who_imports` | Which files import a package / module specifier (or a workspace file path), and which manifest declares it (`package.json`, `pyproject`, `go.mod`, `Cargo.toml`, `*.csproj`, `pom.xml`, Gradle) |
 
 ### Search
 
 | Tool | Purpose |
 | --- | --- |
-| `grep_search` | Regex content search; code hits tagged `[in Class.method]`. `expand: "symbol"` returns the enclosing bodies instead of lines |
+| `grep_search` | Regex content search; code hits tagged `[in Class.method]`. `expand: "symbol"` returns the enclosing bodies instead of lines. Invalid regex is searched as literal text |
 | `find_files` | Glob / name search |
 | `task_context` | Free-text task → ranked symbols (signature, line range, why it matched, likely tests). Use first when the identifier is unknown |
-| `find_symbol` | Heuristic definition lookup (JS/TS/Python/Go/Rust/…) |
+| `find_symbol` | Heuristic definition lookup (JS/TS/Python/Go/Rust/…). One clear hit returns the `symbol_context` bundle |
 | `find_references` | Identifier references tagged with the enclosing symbol. `group_by: "caller"` collapses to one row per caller |
 | `markers` | TODO / FIXME / HACK / XXX … with enclosing symbol and per-tag counts |
 
@@ -85,6 +87,7 @@ Halo Scan exists to make that cheap and intentional:
 | `config_key_usage` | Where an env/config key is read in code and where it is defined in config files |
 | `http_surface` | Route table for Express/Fastify/Hapi/NestJS, Flask/FastAPI/Django, Go, ASP.NET (attributes, minimal APIs), Spring, JAX-RS, Micronaut, Ktor, axum/actix, Rails, Laravel, Next.js file routes |
 | `verify_plan` | Scoped test / lint / typecheck / build commands for the working-tree diff (or `paths[]`). Emits commands only; the host runs them |
+| `explain_failure` | Map compiler / test / runtime output onto workspace frames, enclosing symbols, assertion text, and failing test names |
 
 ### Read
 
@@ -95,7 +98,7 @@ Halo Scan exists to make that cheap and intentional:
 
 All paths are confined to the workspace root (`--cwd`).
 
-34 tools are listed (29 live-tree tools + 5 encyclopedia tools from Encircle;
+37 tools are listed (32 live-tree tools + 5 encyclopedia tools from Encircle;
 `encyclopedia_analyze` is disabled while under development). A handful of **unlisted aliases** are accepted by
 `tools/call` at zero schema cost, because models reach for them anyway:
 `search` / `grep` / `rg` / `search_code` → `grep_search` (`query` → `pattern`),
@@ -104,6 +107,8 @@ All paths are confined to the workspace root (`--cwd`).
 `tree` → `dir_digest`, `search_symbol` → `symbol_search`,
 `search_codebase` / `codebase_search` → `task_context`,
 `related_files` / `blast_radius` → `co_change`, `how_to_test` → `verify_plan`,
+`explain_symbol` / `describe` → `explain`, `diagnose` / `explain_error` → `explain_failure`,
+`start_here` → `orient`,
 and the pre-merge names `get_symbols`, `read_many`, `symbol_history`, `type_hierarchy`,
 `imports_of`, `manifest_summary`, `packages_map`, `recent_focus`. An alias only
 resolves when its target is in the active toolset; `--stats` records the alias
@@ -121,8 +126,8 @@ grouped into packs. `--profile` selects which packs appear in `tools/list`:
 
 | Profile | Tools |
 | --- | --- |
-| *(default)* / `full` | All 34 tools |
-| `base` | Orientation, fs, search, core symbols, git, `task_context` + `activate_pack` |
+| *(default)* / `full` | All 37 tools |
+| `base` | Orientation, fs, search, core symbols, git, `task_context`, `orient`, `explain`, `explain_failure` + `activate_pack` |
 | `symbols` / `quality` / `web` / `config` / `encyclopedia` | `base` ∪ that pack + `activate_pack` |
 | `auto` | Fingerprint the repo: `base` + up to 2 secondary packs (priority `symbols` > `quality` > `web` > `config` > `encyclopedia`) + `activate_pack` |
 | `cline` | Full set minus `read_file`, `list_dir`, `grep_search`, `find_files` (Cline already ships those). No `activate_pack` |
@@ -147,14 +152,15 @@ Aura Wire’s enhanced-tools spawn uses `--profile auto`.
 
 Pick the entry point that matches the question, then narrow:
 
-- **"What is this repo?"** `repo_overview` (manifests and packages included) →
-  `project_conventions` / `entrypoint_map`.
+- **"What is this repo?"** `orient` (or `repo_overview` then `project_conventions` /
+  `entrypoint_map`).
 - **"Where is the code for this task?"** `task_context` with the task text, then
   `get_symbol` / `symbol_context` on a ranked hit.
 - **"Tell me about this file."** `file_brief`, then `get_symbol` (`name` or
   `names[]`) for the parts you need.
-- **"Explain this error / line."** `locate` with a stack trace or `path` +
-  `line`.
+- **"Explain this error / line."** `explain_failure` with the command output, or
+  `explain` / `locate` with a stack trace or `path` + `line`.
+- **"Explain this symbol."** `explain` with the name.
 - **"What changed and what does it touch?"** `changed_symbols` (`since: main`
   for a branch), then `symbol_context` on the interesting ones.
 - **"I'm about to change X."** `symbol_context` (hierarchy included;

@@ -5,7 +5,7 @@
 import { readFile, stat } from "node:fs/promises";
 import path from "node:path";
 
-import { renderBody, renderContext } from "../analysis.mjs";
+import { escapeRe, renderBody, renderContext } from "../analysis.mjs";
 import { enclosingSymbol, enclosingTag, getOutline, isCodeFile } from "../outline.mjs";
 import {
   collectFiles,
@@ -35,12 +35,13 @@ export function createSearchTools({ workspaceRoot }) {
       description:
         "Search file contents with a regular expression. Returns 'path:line: text', and for code files tags each hit " +
         "with the enclosing function/class ('[in Class.method]'). Skips node_modules, .git, and other heavy directories. " +
+        "If the pattern is not a valid JavaScript regular expression, it is searched as literal text. " +
         "For a known symbol's definition use get_symbol; for its usages use find_references; use grep for strings, " +
         "config keys, comments, and fuzzy names.",
       inputSchema: {
         type: "object",
         properties: {
-          pattern: { type: "string", description: "Regular expression (JavaScript syntax)." },
+          pattern: { type: "string", description: "Regular expression (JavaScript syntax). Invalid regex is treated as literal text." },
           path: {
             type: "string",
             description: "Directory or file to search, relative to workspace root. Defaults to whole workspace.",
@@ -68,11 +69,16 @@ export function createSearchTools({ workspaceRoot }) {
       async execute({ pattern, path: searchPath, glob, case_insensitive, max_results, expand, expand_lines }) {
         if (!pattern) throw new Error("pattern must not be empty.");
         let regex;
+        let literalFallback = false;
         try {
           regex = new RegExp(pattern, case_insensitive ? "i" : "");
-        } catch (err) {
-          throw new Error(`Invalid regular expression '${pattern}': ${err.message}`);
+        } catch {
+          regex = new RegExp(escapeRe(pattern), case_insensitive ? "i" : "");
+          literalFallback = true;
         }
+        const literalNote = literalFallback
+          ? `Note: '${pattern}' is not a valid regular expression; searched as literal text.`
+          : "";
         const maxMatches = Math.min(Math.max(1, max_results ?? DEFAULT_MAX_MATCHES), MAX_MATCHES_CAP);
         const start = resolveWithinRoot(root, searchPath);
 
@@ -135,8 +141,8 @@ export function createSearchTools({ workspaceRoot }) {
         }
 
         if (matches.length === 0) {
-          const prefix = globFallbackNote ? `${globFallbackNote} ` : "";
-          return `${prefix}No matches for /${pattern}/ in ${candidates.length} file(s) searched.`;
+          const prefix = [literalNote, globFallbackNote].filter(Boolean).join(" ");
+          return `${prefix ? `${prefix} ` : ""}No matches for /${pattern}/ in ${candidates.length} file(s) searched.`;
         }
         const notes = [];
         if (hitLimit) {
@@ -168,12 +174,12 @@ export function createSearchTools({ workspaceRoot }) {
             }
           }
           const header = `${matches.length} match(es) in ${filesWithMatches} file(s), ${groups.size} enclosing symbol(s)${notes.length ? ` (${notes.join("; ")})` : ""}:`;
-          const out = globFallbackNote ? [globFallbackNote, header, ...blocks] : [header, ...blocks];
+          const out = [literalNote, globFallbackNote, header, ...blocks].filter(Boolean);
           return truncateOutput(out.join("\n\n"));
         }
 
         const header = `${matches.length} match(es) in ${filesWithMatches} file(s)${notes.length ? ` (${notes.join("; ")})` : ""}:`;
-        const out = globFallbackNote ? [globFallbackNote, header, ...matches] : [header, ...matches];
+        const out = [literalNote, globFallbackNote, header, ...matches].filter(Boolean);
         return truncateOutput(out.join("\n"));
       },
     },

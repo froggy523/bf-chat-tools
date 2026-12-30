@@ -218,7 +218,7 @@ test("verify_plan accepts explicit paths", async () => {
 test("cline profile hides shadowed built-ins and keeps the new tools", async () => {
   const listed = createToolset({ workspaceRoot: dir, profile: "cline" }).map((t) => t.name);
   for (const hidden of CLINE_SHADOWED) assert.ok(!listed.includes(hidden), hidden);
-  for (const kept of ["task_context", "co_change", "verify_plan", "file_outline", "repo_overview"]) {
+  for (const kept of ["task_context", "co_change", "verify_plan", "orient", "explain", "explain_failure", "file_outline", "repo_overview"]) {
     assert.ok(listed.includes(kept), kept);
   }
   const { registry, listChanged } = await createManagedToolset({ workspaceRoot: dir, profile: "cline" });

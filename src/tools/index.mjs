@@ -10,6 +10,7 @@ import { createDiscoverTools } from "./discover.mjs";
 import { createEncyclopediaTools } from "./encyclopedia.mjs";
 import { createFsTools } from "./fs.mjs";
 import { createGitTools } from "./git.mjs";
+import { createLocalTools } from "./local.mjs";
 import { createNavigateTools } from "./navigate.mjs";
 import { createOverviewTools } from "./overview.mjs";
 import {
@@ -219,6 +220,11 @@ export const TOOL_ALIASES = {
   related_files: { target: "co_change" },
   blast_radius: { target: "co_change" },
   how_to_test: { target: "verify_plan" },
+  explain_symbol: { target: "explain", args: (a) => ({ ...a, query: a.query ?? a.name }) },
+  describe: { target: "explain", args: (a) => ({ ...a, query: a.query ?? a.name ?? a.symbol }) },
+  diagnose: { target: "explain_failure", args: (a) => ({ ...a, output: a.output ?? a.log ?? a.stderr ?? a.text ?? a.trace }) },
+  explain_error: { target: "explain_failure", args: (a) => ({ ...a, output: a.output ?? a.log ?? a.stderr ?? a.text ?? a.trace }) },
+  start_here: { target: "orient" },
   git_log: { target: "git_history", args: (a) => ({ ...a, mode: "log" }) },
   git_show: { target: "git_history", args: (a) => ({ ...a, mode: "show", ref: a.ref ?? a.rev ?? a.commit ?? a.hash }) },
   git_blame: { target: "git_history", args: (a) => ({ ...a, mode: "blame" }) },
@@ -257,6 +263,7 @@ export function resolveToolCall(tools, name, args = {}) {
 function createAllTools({ workspaceRoot }) {
   return [
     ...createOverviewTools({ workspaceRoot }),
+    ...createLocalTools({ workspaceRoot }),
     ...createContextTools({ workspaceRoot }),
     ...createChangeTools({ workspaceRoot }),
     ...createFsTools({ workspaceRoot }),
